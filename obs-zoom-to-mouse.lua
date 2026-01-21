@@ -51,6 +51,18 @@ local osx_lib = nil
 local osx_nsevent = nil
 local osx_mouse_location = nil
 
+-- macOS screen capture type tracking
+-- 0 = Display, 1 = Window, 2 = Application
+local ScreenCaptureType = {
+    Display = 0,
+    Window = 1,
+    Application = 2
+}
+local screen_capture_type = ScreenCaptureType.Display
+local screen_capture_window_id = 0
+local window_bounds = nil
+local main_screen_height = 0  -- Used for Y coordinate flip on macOS
+
 local use_auto_follow_mouse = true
 local use_follow_outside_bounds = false
 local is_following_mouse = false
@@ -132,15 +144,49 @@ elseif ffi.os == "OSX" then
             double x;
             double y;
         } CGPoint;
+        typedef struct {
+            double x;
+            double y;
+            double width;
+            double height;
+        } CGRect;
         typedef void* SEL;
         typedef void* id;
         typedef void* Method;
+        typedef unsigned int CGWindowID;
+        typedef const void* CFTypeRef;
+        typedef const void* CFArrayRef;
+        typedef const void* CFDictionaryRef;
+        typedef const void* CFStringRef;
+        typedef const void* CFNumberRef;
+        typedef signed long CFIndex;
+        typedef unsigned int uint32_t;
+        typedef int int32_t;
 
+        // Objective-C runtime
         SEL sel_registerName(const char *str);
         id objc_getClass(const char*);
         Method class_getClassMethod(id cls, SEL name);
         void* method_getImplementation(Method);
         int access(const char *path, int amode);
+
+        // CoreFoundation
+        CFIndex CFArrayGetCount(CFArrayRef theArray);
+        const void* CFArrayGetValueAtIndex(CFArrayRef theArray, CFIndex idx);
+        const void* CFDictionaryGetValue(CFDictionaryRef theDict, const void* key);
+        bool CFNumberGetValue(CFNumberRef number, int theType, void* valuePtr);
+        void CFRelease(CFTypeRef cf);
+
+        // CoreGraphics Window functions
+        CFArrayRef CGWindowListCopyWindowInfo(uint32_t option, CGWindowID relativeToWindow);
+        bool CGRectMakeWithDictionaryRepresentation(CFDictionaryRef dict, CGRect* rect);
+
+        // CoreGraphics Display functions
+        uint32_t CGMainDisplayID(void);
+        CGRect CGDisplayBounds(uint32_t display);
+
+        // CoreFoundation string constants (we'll get these dynamically)
+        CFStringRef CFStringCreateWithCString(CFTypeRef alloc, const char* cStr, uint32_t encoding);
     ]])
 
     osx_lib = ffi.load("libobjc")
@@ -155,6 +201,85 @@ elseif ffi.os == "OSX" then
             osx_mouse_location = ffi.cast("CGPoint(*)(void*, void*)", imp)
         end
     end
+
+    -- Load CoreGraphics for window bounds queries
+    local cg_lib = ffi.load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    local cf_lib = ffi.load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+
+    -- Constants
+    local kCGWindowListOptionIncludingWindow = 8  -- 1 << 3
+    local kCGNullWindowID = 0
+    local kCFStringEncodingUTF8 = 0x08000100
+
+    -- Create CFString keys for window bounds dictionary
+    local function create_cfstring(str)
+        return cf_lib.CFStringCreateWithCString(nil, str, kCFStringEncodingUTF8)
+    end
+
+    local kCGWindowBounds_key = create_cfstring("kCGWindowBounds")
+    local kCGWindowNumber_key = create_cfstring("kCGWindowNumber")
+
+    -- Function to get window bounds by window ID
+    function get_window_bounds(window_id)
+        if window_id == nil or window_id == 0 then
+            return nil
+        end
+
+        -- Get window info for the specific window
+        local window_list = cg_lib.CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window_id)
+        if window_list == nil then
+            log("WARNING: CGWindowListCopyWindowInfo returned nil for window " .. window_id)
+            return nil
+        end
+
+        local count = cf_lib.CFArrayGetCount(window_list)
+        if count == 0 then
+            cf_lib.CFRelease(window_list)
+            log("WARNING: No windows found for window ID " .. window_id)
+            return nil
+        end
+
+        -- Get the first (and should be only) window info dict
+        local window_info = cf_lib.CFArrayGetValueAtIndex(window_list, 0)
+        if window_info == nil then
+            cf_lib.CFRelease(window_list)
+            return nil
+        end
+
+        -- Get the bounds dictionary
+        local bounds_dict = cf_lib.CFDictionaryGetValue(window_info, kCGWindowBounds_key)
+        if bounds_dict == nil then
+            cf_lib.CFRelease(window_list)
+            log("WARNING: No bounds found for window " .. window_id)
+            return nil
+        end
+
+        -- Convert bounds dictionary to CGRect
+        local rect = ffi.new("CGRect[1]")
+        if cg_lib.CGRectMakeWithDictionaryRepresentation(bounds_dict, rect) then
+            local result = {
+                x = rect[0].x,
+                y = rect[0].y,
+                width = rect[0].width,
+                height = rect[0].height
+            }
+            cf_lib.CFRelease(window_list)
+            return result
+        end
+
+        cf_lib.CFRelease(window_list)
+        return nil
+    end
+
+    -- Function to get the main screen height (needed for Y coordinate flip)
+    function get_main_screen_height()
+        local main_display = cg_lib.CGMainDisplayID()
+        local bounds = cg_lib.CGDisplayBounds(main_display)
+        return bounds.height
+    end
+
+    -- Initialize main screen height
+    main_screen_height = get_main_screen_height()
 end
 
 ---
@@ -183,16 +308,29 @@ function get_mouse_pos()
             if osx_lib ~= nil and osx_nsevent ~= nil and osx_mouse_location ~= nil then
                 local point = osx_mouse_location(osx_nsevent.class, osx_nsevent.sel)
                 mouse.x = point.x
-                if monitor_info ~= nil then
+
+                -- For Y flip, we need to use the appropriate height:
+                -- - For window/app capture: use main screen height (coordinates are screen-relative)
+                -- - For display capture: use display height
+                local flip_height = 0
+                if screen_capture_type == ScreenCaptureType.Window or screen_capture_type == ScreenCaptureType.Application then
+                    -- Use main screen height for window/app capture
+                    flip_height = main_screen_height
+                elseif monitor_info ~= nil then
+                    -- Use display height for display capture
                     if monitor_info.display_height > 0 then
-                        mouse.y = monitor_info.display_height - point.y
+                        flip_height = monitor_info.display_height
                     else
-                        mouse.y = monitor_info.height - point.y
+                        flip_height = monitor_info.height
                     end
+                end
+
+                if flip_height > 0 then
+                    mouse.y = flip_height - point.y
                 else
-                    -- No monitor_info - cannot flip Y coordinate correctly
+                    -- No height available - cannot flip Y coordinate correctly
                     mouse.y = point.y
-                    log("WARNING: OSX mouse without monitor_info: " .. point.x .. "," .. point.y)
+                    log("WARNING: OSX mouse without flip height: " .. point.x .. "," .. point.y)
                 end
             end
         end
@@ -314,66 +452,112 @@ function get_monitor_info(source)
     if is_display_capture(source) and not use_monitor_override then
         local dc_info = get_dc_info()
         if dc_info ~= nil then
-            local props = obs.obs_source_properties(source)
-            if props ~= nil then
-                local monitor_id_prop = obs.obs_properties_get(props, dc_info.prop_id)
-                if monitor_id_prop then
-                    local found = nil
-                    local settings = obs.obs_source_get_settings(source)
-                    if settings ~= nil then
-                        local to_match
-                        if dc_info.prop_type == "string" then
-                            to_match = obs.obs_data_get_string(settings, dc_info.prop_id)
-                        elseif dc_info.prop_type == "int" then
-                            to_match = obs.obs_data_get_int(settings, dc_info.prop_id)
-                        end
+            -- Check for macOS screen_capture with window/app capture mode
+            if ffi.os == "OSX" and dc_info.source_id == "screen_capture" then
+                local settings = obs.obs_source_get_settings(source)
+                if settings ~= nil then
+                    -- Get the capture type (0=Display, 1=Window, 2=Application)
+                    local capture_type = obs.obs_data_get_int(settings, "type")
+                    screen_capture_type = capture_type
 
-                        local item_count = obs.obs_property_list_item_count(monitor_id_prop);
-                        for i = 0, item_count do
-                            local name = obs.obs_property_list_item_name(monitor_id_prop, i)
-                            local value
-                            if dc_info.prop_type == "string" then
-                                value = obs.obs_property_list_item_string(monitor_id_prop, i)
-                            elseif dc_info.prop_type == "int" then
-                                value = obs.obs_property_list_item_int(monitor_id_prop, i)
+                    if capture_type == ScreenCaptureType.Window then
+                        -- Window capture mode - get window ID and bounds
+                        local window_id = obs.obs_data_get_int(settings, "window")
+                        screen_capture_window_id = window_id
+                        log("macOS Screen Capture: Window mode, window_id=" .. window_id)
+
+                        if window_id > 0 and get_window_bounds then
+                            local bounds = get_window_bounds(window_id)
+                            if bounds then
+                                window_bounds = bounds
+                                info = {
+                                    x = bounds.x,
+                                    y = bounds.y,
+                                    width = bounds.width,
+                                    height = bounds.height,
+                                    scale_x = 1,
+                                    scale_y = 1,
+                                    display_width = bounds.width,
+                                    display_height = bounds.height
+                                }
+                                log("Window bounds: " .. format_table(info))
                             end
-
-                            if value == to_match then
-                                found = name
-                                break
-                            end
                         end
-                        obs.obs_data_release(settings)
+                    elseif capture_type == ScreenCaptureType.Application then
+                        -- Application capture mode - harder to handle, use display info
+                        log("macOS Screen Capture: Application mode (using display fallback)")
+                        screen_capture_type = ScreenCaptureType.Application
+                        -- Fall through to display parsing below
+                    else
+                        -- Display capture mode
+                        log("macOS Screen Capture: Display mode")
+                        screen_capture_type = ScreenCaptureType.Display
                     end
-
-                    -- This works for my machine as the monitor names are given as "U2790B: 3840x2160 @ -1920,0 (Primary Monitor)"
-                    -- I don't know if this holds true for other machines and/or OBS versions
-                    -- TODO: Update this with some custom FFI calls to find the monitor top-left x and y coordinates if it doesn't work for anyone else
-                    -- TODO: Refactor this into something that would work with Windows/Linux/Mac assuming we can't do it like this
-                    if found then
-                        log("Parsing display name: " .. found)
-                        local x, y = found:match("(-?%d+),(-?%d+)")
-                        local width, height = found:match("(%d+)x(%d+)")
-
-                        info = { x = 0, y = 0, width = 0, height = 0 }
-                        info.x = tonumber(x, 10)
-                        info.y = tonumber(y, 10)
-                        info.width = tonumber(width, 10)
-                        info.height = tonumber(height, 10)
-                        info.scale_x = 1
-                        info.scale_y = 1
-                        info.display_width = info.width
-                        info.display_height = info.height
-
-                        log("Parsed the following display information\n" .. format_table(info))
-
-                        if info.width == 0 and info.height == 0 then
-                            info = nil
-                        end
-                    end
+                    obs.obs_data_release(settings)
                 end
+            end
 
-                obs.obs_properties_destroy(props)
+            -- If we didn't get window info, try display parsing
+            if info == nil then
+                local props = obs.obs_source_properties(source)
+                if props ~= nil then
+                    local monitor_id_prop = obs.obs_properties_get(props, dc_info.prop_id)
+                    if monitor_id_prop then
+                        local found = nil
+                        local settings = obs.obs_source_get_settings(source)
+                        if settings ~= nil then
+                            local to_match
+                            if dc_info.prop_type == "string" then
+                                to_match = obs.obs_data_get_string(settings, dc_info.prop_id)
+                            elseif dc_info.prop_type == "int" then
+                                to_match = obs.obs_data_get_int(settings, dc_info.prop_id)
+                            end
+
+                            local item_count = obs.obs_property_list_item_count(monitor_id_prop);
+                            for i = 0, item_count do
+                                local name = obs.obs_property_list_item_name(monitor_id_prop, i)
+                                local value
+                                if dc_info.prop_type == "string" then
+                                    value = obs.obs_property_list_item_string(monitor_id_prop, i)
+                                elseif dc_info.prop_type == "int" then
+                                    value = obs.obs_property_list_item_int(monitor_id_prop, i)
+                                end
+
+                                if value == to_match then
+                                    found = name
+                                    break
+                                end
+                            end
+                            obs.obs_data_release(settings)
+                        end
+
+                        -- This works for my machine as the monitor names are given as "U2790B: 3840x2160 @ -1920,0 (Primary Monitor)"
+                        -- I don't know if this holds true for other machines and/or OBS versions
+                        if found then
+                            log("Parsing display name: " .. found)
+                            local x, y = found:match("(-?%d+),(-?%d+)")
+                            local width, height = found:match("(%d+)x(%d+)")
+
+                            info = { x = 0, y = 0, width = 0, height = 0 }
+                            info.x = tonumber(x, 10)
+                            info.y = tonumber(y, 10)
+                            info.width = tonumber(width, 10)
+                            info.height = tonumber(height, 10)
+                            info.scale_x = 1
+                            info.scale_y = 1
+                            info.display_width = info.width
+                            info.display_height = info.height
+
+                            log("Parsed the following display information\n" .. format_table(info))
+
+                            if info.width == 0 and info.height == 0 then
+                                info = nil
+                            end
+                        end
+                    end
+
+                    obs.obs_properties_destroy(props)
+                end
             end
         end
     end
@@ -871,6 +1055,24 @@ function on_toggle_zoom(pressed)
                 end
             else
                 log("Zooming in")
+
+                -- Refresh window bounds if in window capture mode (window may have moved)
+                if ffi.os == "OSX" and screen_capture_type == ScreenCaptureType.Window and screen_capture_window_id > 0 then
+                    if get_window_bounds then
+                        local bounds = get_window_bounds(screen_capture_window_id)
+                        if bounds then
+                            window_bounds = bounds
+                            if monitor_info then
+                                monitor_info.x = bounds.x
+                                monitor_info.y = bounds.y
+                                monitor_info.width = bounds.width
+                                monitor_info.height = bounds.height
+                                log("Refreshed window bounds: " .. bounds.x .. "," .. bounds.y .. " " .. bounds.width .. "x" .. bounds.height)
+                            end
+                        end
+                    end
+                end
+
                 -- To zoom in, we get a new target based on where the mouse was when zoom was clicked
                 zoom_state = ZoomState.ZoomingIn
                 zoom_info.zoom_to = zoom_value
@@ -913,6 +1115,19 @@ function on_timer()
         else
             -- If we are not zooming we only move the x/y to follow the mouse (width/height stay constant)
             if is_following_mouse then
+                -- Refresh window bounds if in window capture mode (window may have moved)
+                if ffi.os == "OSX" and screen_capture_type == ScreenCaptureType.Window and screen_capture_window_id > 0 then
+                    if get_window_bounds then
+                        local bounds = get_window_bounds(screen_capture_window_id)
+                        if bounds and monitor_info then
+                            monitor_info.x = bounds.x
+                            monitor_info.y = bounds.y
+                            monitor_info.width = bounds.width
+                            monitor_info.height = bounds.height
+                        end
+                    end
+                end
+
                 zoom_target = get_target_position(zoom_info)
 
                 local skip_frame = false
