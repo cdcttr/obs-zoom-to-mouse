@@ -3,10 +3,13 @@
 -- An OBS lua script to zoom a display-capture source to focus on the mouse.
 -- Copyright (c) BlankSourceCode.  All rights reserved.
 --
+-- Compatibility: OBS Studio 30.0+ (uses obs_sceneitem_get_info2/set_info2)
+--                macOS: OBS 30.0+ uses screen_capture, earlier uses display_capture
+--
 
 local obs = obslua
 local ffi = require("ffi")
-local VERSION = "1.0.2"
+local VERSION = "1.0.3"
 local CROP_FILTER_NAME = "obs-zoom-to-mouse-crop"
 
 local socket_available, socket = pcall(require, "ljsocket")
@@ -186,6 +189,10 @@ function get_mouse_pos()
                     else
                         mouse.y = monitor_info.height - point.y
                     end
+                else
+                    -- No monitor_info - cannot flip Y coordinate correctly
+                    mouse.y = point.y
+                    log("WARNING: OSX mouse without monitor_info: " .. point.x .. "," .. point.y)
                 end
             end
         end
@@ -448,7 +455,7 @@ function release_sceneitem()
 
         if sceneitem_info_orig ~= nil then
             log("Transform info reset back to original")
-            obs.obs_sceneitem_get_info(sceneitem, sceneitem_info_orig)
+            obs.obs_sceneitem_set_info2(sceneitem, sceneitem_info_orig)
             sceneitem_info_orig = nil
         end
 
@@ -507,25 +514,27 @@ function refresh_sceneitem(find_newest)
                             local s = table.remove(queue, 1)
                             log("Looking in scene '" .. obs.obs_source_get_name(obs.obs_scene_get_source(s)) .. "'")
 
-                            -- Check if the current scene has the target scene item
-                            local found = obs.obs_scene_find_source(s, source_name)
-                            if found ~= nil then
-                                log("Found sceneitem '" .. source_name .. "'")
-                                obs.obs_sceneitem_addref(found)
-                                return found
-                            end
-
-                            -- If the current scene has nested scenes, enqueue them for later examination
+                            -- Enumerate all items in the scene to find our target
+                            -- Note: obs_scene_find_source was deprecated in OBS 31.0
                             local all_items = obs.obs_scene_enum_items(s)
                             if all_items then
                                 for _, item in pairs(all_items) do
-                                    local nested = obs.obs_sceneitem_get_source(item)
-                                    if nested ~= nil then
-                                        if obs.obs_source_is_scene(nested) then
-                                            local nested_scene = obs.obs_scene_from_source(nested)
+                                    local item_source = obs.obs_sceneitem_get_source(item)
+                                    if item_source ~= nil then
+                                        local item_name = obs.obs_source_get_name(item_source)
+                                        if item_name == source_name then
+                                            log("Found sceneitem '" .. source_name .. "'")
+                                            obs.obs_sceneitem_addref(item)
+                                            obs.sceneitem_list_release(all_items)
+                                            return item
+                                        end
+
+                                        -- If this item is a nested scene or group, enqueue for later examination
+                                        if obs.obs_source_is_scene(item_source) then
+                                            local nested_scene = obs.obs_scene_from_source(item_source)
                                             table.insert(queue, nested_scene)
-                                        elseif obs.obs_source_is_group(nested) then
-                                            local nested_scene = obs.obs_group_from_source(nested)
+                                        elseif obs.obs_source_is_group(item_source) then
+                                            local nested_scene = obs.obs_group_from_source(item_source)
                                             table.insert(queue, nested_scene)
                                         end
                                     end
@@ -574,13 +583,13 @@ function refresh_sceneitem(find_newest)
     if sceneitem ~= nil then
         -- Capture the original settings so we can restore them later
         sceneitem_info_orig = obs.obs_transform_info()
-        obs.obs_sceneitem_get_info(sceneitem, sceneitem_info_orig)
+        obs.obs_sceneitem_get_info2(sceneitem, sceneitem_info_orig)
 
         sceneitem_crop_orig = obs.obs_sceneitem_crop()
         obs.obs_sceneitem_get_crop(sceneitem, sceneitem_crop_orig)
 
         sceneitem_info = obs.obs_transform_info()
-        obs.obs_sceneitem_get_info(sceneitem, sceneitem_info)
+        obs.obs_sceneitem_get_info2(sceneitem, sceneitem_info)
 
         sceneitem_crop = obs.obs_sceneitem_crop()
         obs.obs_sceneitem_get_crop(sceneitem, sceneitem_crop)
@@ -631,7 +640,7 @@ function refresh_sceneitem(find_newest)
             sceneitem_info.bounds.x = source_width * sceneitem_info.scale.x
             sceneitem_info.bounds.y = source_height * sceneitem_info.scale.y
 
-            obs.obs_sceneitem_set_info(sceneitem, sceneitem_info)
+            obs.obs_sceneitem_set_info2(sceneitem, sceneitem_info)
 
             log("WARNING: Found existing non-boundingbox transform. This may cause issues with zooming.\n" ..
                 "         Settings have been auto converted to a bounding box scaling transfrom instead.\n" ..
@@ -725,6 +734,7 @@ function refresh_sceneitem(find_newest)
             r = sceneitem_crop_orig.right,
             b = sceneitem_crop_orig.bottom
         }
+
         --log("Transform updated. Using following values -\n" .. format_table(zoom_info))
 
         -- Set the initial the crop filter data to match the source
@@ -775,9 +785,27 @@ function get_target_position(zoom)
     -- This can happen with cloned sources, where it is cloning a scene that has a full screen display.
     -- The display will be the full desktop pixel size, but the cloned scene will be scaled down to the canvas,
     -- so we need to scale down the mouse movement to match
-    if monitor_info and monitor_info.scale_x and monitor_info.scale_y then
-        mouse.x = mouse.x * monitor_info.scale_x
-        mouse.y = mouse.y * monitor_info.scale_y
+    --
+    -- On macOS with Retina displays, the source captures at pixel resolution but NSEvent.mouseLocation
+    -- returns coordinates in points. We auto-calculate the scale from source_size vs monitor_info.
+    local scale_x = monitor_info and monitor_info.scale_x or 1
+    local scale_y = monitor_info and monitor_info.scale_y or 1
+
+    -- Auto-calculate Retina/HiDPI scale if on macOS and scale is 1 (not manually overridden)
+    if ffi.os == "OSX" and monitor_info and not use_monitor_override then
+        if monitor_info.width > 0 and monitor_info.height > 0 then
+            if zoom.source_size.width > monitor_info.width then
+                scale_x = zoom.source_size.width / monitor_info.width
+            end
+            if zoom.source_size.height > monitor_info.height then
+                scale_y = zoom.source_size.height / monitor_info.height
+            end
+        end
+    end
+
+    if scale_x ~= 1 or scale_y ~= 1 then
+        mouse.x = mouse.x * scale_x
+        mouse.y = mouse.y * scale_y
     end
 
     -- Get the new size after we zoom
@@ -850,6 +878,7 @@ function on_toggle_zoom(pressed)
                 locked_center = nil
                 locked_last_pos = nil
                 zoom_target = get_target_position(zoom_info)
+
             end
 
             -- Since we are zooming we need to start the timer for the animation and tracking
@@ -1406,7 +1435,8 @@ function script_unload()
     is_script_loaded = false
 
     -- Clean up the memory usage
-    if major > 29.1 or (major == 29.1 and minor > 2) then -- 29.1.2 and below seems to crash if you do this, so we ignore it as the script is closing anyway
+    -- Note: OBS 29.1.2 and below crashes on cleanup, so we skip it for those versions
+    if major > 29.1 or (major == 29.1 and minor > 2) then
         local transitions = obs.obs_frontend_get_transitions()
         if transitions ~= nil then
             for i, s in pairs(transitions) do
